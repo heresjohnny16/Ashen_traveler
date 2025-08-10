@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>Ashen Traverse — a tiny soulslike side-scroller</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #0b0e12; /* night */
+    color: #e6e6e6;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+    overflow: hidden;
+  }
+  #game {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    touch-action: none;
+    background: radial-gradient(1200px 700px at 50% 70%, #0f141a, #090b0e 70%, #060709);
+  }
+  /* Mobile controls */
+  .hud {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+  }
+  .btn {
+    position: absolute;
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    border: 2px solid rgba(255,255,255,0.15);
+    background: rgba(255,255,255,0.06);
+    backdrop-filter: blur(2px);
+    -webkit-backdrop-filter: blur(2px);
+    box-shadow: 0 2px 10px rgba(0,0,0,0.4) inset;
+    pointer-events: auto;
+    user-select: none;
+  }
+  .btn:active {
+    background: rgba(255,255,255,0.12);
+  }
+  /* Left cluster */
+  #left { left: 18px; bottom: 32px; }
+  #right { left: 96px; bottom: 32px; }
+  #jump { right: 24px; bottom: 96px; }
+  #attack { right: 24px; bottom: 24px; }
+  #roll { right: 104px; bottom: 24px; }
+  #interact { right: 104px; bottom: 96px; }
+  .btn span {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    color: rgba(255,255,255,0.9);
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: 0.5px;
+  }
+  .bar {
+    position: fixed;
+    left: 18px; top: 18px;
+    width: min(420px, 60vw);
+    height: 12px;
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 8px;
+    background: rgba(255,255,255,0.04);
+    overflow: hidden;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.35) inset;
+  }
+  .bar .hp { height: 100%; background: linear-gradient(90deg, #7d1b1b, #c02a2a); width: 100%; }
+  .bar .stam { height: 100%; background: linear-gradient(90deg, #166534, #22c55e); width: 100%; }
+  .bar + .bar { top: 36px; }
+  .toast {
+    position: fixed; top: 18px; right: 18px;
+    font-size: 14px; opacity: 0.85;
+    max-width: 40ch; text-align: right;
+  }
+  .popup {
+    position: fixed; left: 50%; top: 30%;
+    transform: translate(-50%, -50%);
+    background: rgba(12,14,18,0.9);
+    border: 1px solid rgba(255,255,255,0.15);
+    padding: 16px 20px; border-radius: 10px;
+    text-align: center; display: none;
+  }
+  .popup button {
+    background: #1f2937; color: #fff; border: 1px solid rgba(255,255,255,0.18);
+    padding: 8px 12px; border-radius: 8px; cursor: pointer;
+    margin-top: 8px;
+  }
+  a, a:visited { color: #9ecbff; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div class="hud">
+  <div class="bar"><div id="hpFill" class="hp"></div></div>
+  <div class="bar"><div id="stamFill" class="stam"></div></div>
+  <div id="toast" class="toast">Tip: Parry with perfect timing (roll = brief invulnerability).</div>
+
+  <!-- Touch buttons (hidden on large screens via JS if a keyboard is detected) -->
+  <div id="left" class="btn"><span>◀︎</span></div>
+  <div id="right" class="btn"><span>▶︎</span></div>
+  <div id="jump" class="btn"><span>⤒</span></div>
+  <div id="attack" class="btn"><span>⚔︎</span></div>
+  <div id="roll" class="btn"><span>↺</span></div>
+  <div id="interact" class="btn"><span>☼</span></div>
+</div>
+
+<div id="popup" class="popup">
+  <div style="font-weight:700;margin-bottom:6px;">You Died</div>
+  <div style="opacity:.85">Return to last shrine?</div>
+  <button id="respawnBtn">Respawn</button>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const hudHP = document.getElementById('hpFill');
+  const hudSt = document.getElementById('stamFill');
+  const toast = document.getElementById('toast');
+  const popup = document.getElementById('popup');
+  const respawnBtn = document.getElementById('respawnBtn');
+
+  const BTN = {
+    left: document.getElementById('left'),
+    right: document.getElementById('right'),
+    jump: document.getElementById('jump'),
+    attack: document.getElementById('attack'),
+    roll: document.getElementById('roll'),
+    interact: document.getElementById('interact'),
+  };
+
+  const DPR = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+
+  let W = 0, H = 0;
+  function resize() {
+    W = Math.floor(window.innerWidth);
+    H = Math.floor(window.innerHeight);
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize, { passive: true });
+  resize();
+
+  // WORLD
+  const GRAV = 2200;
+  const FRICTION = 0.85;
+  const level = {
+    width: 3600,
+    height: 1200,
+    platforms: [
+      // ground
+      {x: -400, y: H - 64, w: 4600, h: 120},
+      // ledges
+      {x: 400, y: H - 180, w: 220, h: 18},
+      {x: 760, y: H - 260, w: 220, h: 18},
+      {x: 1100, y: H - 160, w: 260, h: 18},
+      {x: 1500, y: H - 220, w: 200, h: 18},
+      // boss arena floor
+      {x: 2200, y: H - 64, w: 1200, h: 120},
+    ],
+    spawn: {x: 120, y: H - 200},
+    shrine: {x: 600, y: H - 96},
+    fogDoor: {x: 2050, y: H - 128, w: 40, h: 128},
+  };
+
+  // CAMERA
+  const cam = { x: 0, y: 0 };
+  function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+  // INPUT
+  const keys = new Set();
+  let input = {left:false, right:false, up:false, attack:false, roll:false, interact:false};
+
+  const keymap = {
+    ArrowLeft: 'left', KeyA: 'left',
+    ArrowRight: 'right', KeyD: 'right',
+    ArrowUp: 'up', Space: 'up', KeyW: 'up',
+    KeyJ: 'attack', KeyK: 'roll', KeyE: 'interact',
+    KeyF: 'attack',
+  };
+
+  window.addEventListener('keydown', (e) => {
+    const k = keymap[e.code];
+    if (k) { keys.add(k); e.preventDefault(); }
+  });
+  window.addEventListener('keyup', (e) => {
+    const k = keymap[e.code];
+    if (k) { keys.delete(k); e.preventDefault(); }
+  });
+
+  // Touch helpers
+  function bindTouch(el, prop) {
+    const on = (v) => { input[prop] = v; };
+    el.addEventListener('touchstart', (e) => { on(true); e.preventDefault(); }, {passive:false});
+    el.addEventListener('touchend', (e) => { on(false); e.preventDefault(); }, {passive:false});
+    el.addEventListener('touchcancel', (e) => { on(false); e.preventDefault(); }, {passive:false});
+  }
+  bindTouch(BTN.left, 'left');
+  bindTouch(BTN.right, 'right');
+  bindTouch(BTN.jump, 'up');
+  bindTouch(BTN.attack, 'attack');
+  bindTouch(BTN.roll, 'roll');
+  bindTouch(BTN.interact, 'interact');
+
+  // Hide touch buttons on wide screens with keyboard input
+  let keyboardSeen = false;
+  window.addEventListener('keydown', () => {
+    if (!keyboardSeen) {
+      keyboardSeen = true;
+      document.querySelectorAll('.btn').forEach(b => b.style.display = 'none');
+    }
+  }, { once: true });
+
+  // Player + combat
+  function createPlayer() {
+    return {
+      x: level.spawn.x, y: level.spawn.y,
+      w: 36, h: 58,
+      vx: 0, vy: 0,
+      dir: 1,
+      onGround: false,
+      hp: 100, hpMax: 100,
+      stam: 100, stamMax: 100,
+      iFrames: 0,
+      rollT: 0,
+      atkT: 0,
+      dead: false,
+      lastShrine: {...level.shrine},
+      collectedAsh: 0,
+      parryWindow: 0,
+    };
+  }
+  const player = createPlayer();
+
+  const enemy = {
+    x: 2650, y: H - 140, w: 64, h: 96,
+    vx: 0, vy: 0, onGround: false,
+    hp: 220, hpMax: 220,
+    state: 'idle', // idle, windup, strike, recover, hurt, dead
+    t: 0,
+    dir: -1,
+    aggro: false,
+  };
+
+  // Simple collisions
+  function aabb(a,b) {
+    return (a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y);
+  }
+
+  function physicsBody(ent, dt) {
+    ent.vy += GRAV * dt;
+    ent.x += ent.vx * dt;
+    ent.y += ent.vy * dt;
+    ent.onGround = false;
+    for (const p of level.platforms) {
+      // horizontal
+      if (aabb(ent, p)) {
+        if (ent.vx > 0) ent.x = p.x - ent.w;
+        else if (ent.vx < 0) ent.x = p.x + p.w;
+        ent.vx = 0;
+      }
+    }
+    // vertical
+    ent.y += 0; // already moved
+    for (const p of level.platforms) {
+      if (aabb(ent, p)) {
+        if (ent.vy > 0) { ent.y = p.y - ent.h; ent.onGround = true; }
+        else if (ent.vy < 0) { ent.y = p.y + p.h; }
+        ent.vy = 0;
+      }
+    }
+  }
+
+  function updatePlayer(dt) {
+    // derive input from keys if any
+    input.left = input.left || keys.has('left');
+    input.right = input.right || keys.has('right');
+    input.up = input.up || keys.has('up');
+    input.attack = input.attack || keys.has('attack');
+    input.roll = input.roll || keys.has('roll');
+    input.interact = input.interact || keys.has('interact');
+
+    const speed = 260;
+    const jumpV = -720;
+    const rollCost = 20;
+    const atkCost = 15;
+
+    if (player.dead) return;
+
+    // Horizontal
+    let ax = 0;
+    if (input.left) ax -= speed;
+    if (input.right) ax += speed;
+    player.vx = ax;
+    if (ax !== 0) player.dir = Math.sign(ax);
+
+    // Jump
+    if (input.up && player.onGround && player.stam >= 5) {
+      player.vy = jumpV;
+      player.onGround = false;
+      player.stam -= 5;
+    }
+
+    // Attack
+    if (player.atkT <= 0 && input.attack && player.stam >= atkCost) {
+      player.atkT = 0.35; // attack duration
+      player.stam -= atkCost;
+    }
+    // Roll (brief i-frames)
+    if (player.rollT <= 0 && input.roll && player.stam >= rollCost) {
+      player.rollT = 0.5;
+      player.iFrames = 0.35;
+      player.stam -= rollCost;
+      // burst of velocity
+      player.vx = player.dir * 480;
+      player.vy = Math.min(player.vy, 0);
+    }
+
+    // stamina regen
+    if (!input.attack && !input.roll && ax === 0 && player.onGround) {
+      player.stam = Math.min(player.stamMax, player.stam + 40 * dt);
+    } else {
+      player.stam = Math.min(player.stamMax, player.stam + 20 * dt);
+    }
+
+    player.atkT = Math.max(0, player.atkT - dt);
+    player.rollT = Math.max(0, player.rollT - dt);
+    player.iFrames = Math.max(0, player.iFrames - dt);
+    player.parryWindow = Math.max(0, player.parryWindow - dt);
+
+    physicsBody(player, dt);
+
+    // Interact with shrine / fog door
+    const shrine = {x: level.shrine.x, y: level.shrine.y, w: 24, h: 40};
+    if (aabb(player, shrine) && input.interact) {
+      player.hp = player.hpMax;
+      player.stam = player.stamMax;
+      toast.textContent = 'Rested at Shrine: health and stamina restored.';
+      player.lastShrine = {...level.shrine};
+      input.interact = false;
+    }
+    const fog = {x: level.fogDoor.x, y: level.fogDoor.y, w: level.fogDoor.w, h: level.fogDoor.h};
+    if (aabb(player, fog) && input.interact) {
+      enemy.aggro = true;
+      toast.textContent = 'A presence stirs beyond the fog...';
+      input.interact = false;
+    }
+
+    // Clear one-shot inputs after processing to prevent repeats
+    input.up = false;
+    input.attack = false;
+    input.roll = false;
+    input.interact = false;
+  }
+
+  function dealDamage(target, dmg) {
+    if (target.hp <= 0) return;
+    target.hp -= dmg;
+    if (target.hp <= 0) {
+      target.hp = 0;
+      target.state = 'dead';
+      toast.textContent = 'Victory. Touch the shrine to recover.';
+    } else {
+      target.state = 'hurt';
+      target.t = 0.2;
+    }
+  }
+
+  function updateEnemy(dt) {
+    if (enemy.state === 'dead') return;
+
+    // Gravity + basic ground
+    physicsBody(enemy, dt);
+
+    const dist = (player.x + player.w/2) - (enemy.x + enemy.w/2);
+    enemy.dir = dist < 0 ? -1 : 1;
+
+    if (!enemy.aggro) return;
+
+    enemy.t -= dt;
+
+    if (enemy.state === 'idle') {
+      // choose next action
+      if (Math.abs(dist) > 180) {
+        enemy.vx = 120 * enemy.dir; // approach
+      } else {
+        enemy.vx = 0;
+        enemy.state = 'windup';
+        enemy.t = 0.7;
+      }
+    } else if (enemy.state === 'windup') {
+      enemy.vx = 0;
+      if (enemy.t <= 0) {
+        enemy.state = 'strike';
+        enemy.t = 0.25;
+      }
+    } else if (enemy.state === 'strike') {
+      // active hit
+      const hit = {
+        x: enemy.x + (enemy.dir > 0 ? enemy.w-8 : -56),
+        y: enemy.y + 12,
+        w: 64, h: 36
+      };
+      // knockback a bit
+      if (aabb(hit, player) && player.iFrames <= 0) {
+        player.vx = enemy.dir * 260;
+        player.vy = -240;
+        player.hp -= 28;
+        player.iFrames = 0.45;
+        if (player.hp <= 0) {
+          player.dead = true;
+          showPopup();
+        }
+      }
+      if (enemy.t <= 0) {
+        enemy.state = 'recover';
+        enemy.t = 0.5;
+      }
+    } else if (enemy.state === 'recover') {
+      if (enemy.t <= 0) {
+        enemy.state = 'idle';
+      }
+    } else if (enemy.state === 'hurt') {
+      enemy.vx = 0;
+      if (enemy.t <= 0) enemy.state = 'idle';
+    }
+  }
+
+  function playerAttackCheck() {
+    if (player.atkT > 0.1 && player.atkT < 0.25) {
+      // active frames
+      const hit = {
+        x: player.x + (player.dir > 0 ? player.w-6 : -40),
+        y: player.y + 10, w: 46, h: 28
+      };
+      const boss = {x: enemy.x, y: enemy.y, w: enemy.w, h: enemy.h};
+      if (aabb(hit, boss) && enemy.state !== 'dead') {
+        dealDamage(enemy, 18);
+        // small stagger
+        enemy.vx = player.dir * 80;
+      }
+    }
+  }
+
+  function showPopup() {
+    popup.style.display = 'block';
+  }
+  function hidePopup() {
+    popup.style.display = 'none';
+  }
+  respawnBtn.addEventListener('click', () => {
+    // respawn at last shrine
+    player.x = player.lastShrine.x - 12;
+    player.y = player.lastShrine.y - player.h;
+    player.vx = player.vy = 0;
+    player.hp = player.hpMax;
+    player.stam = player.stamMax;
+    player.dead = false;
+    // reset enemy if dead
+    if (enemy.state === 'dead') {
+      enemy.hp = enemy.hpMax;
+      enemy.state = 'idle';
+      enemy.x = 2650; enemy.y = H - 140; enemy.vx = enemy.vy = 0;
+      enemy.aggro = false;
+    }
+    hidePopup();
+  });
+
+  // RENDERING
+  function drawBackground() {
+    // Parallax layers
+    const skyGrad = ctx.createLinearGradient(0,0,0,H);
+    skyGrad.addColorStop(0, '#0b0f14');
+    skyGrad.addColorStop(1, '#080a0d');
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0,0,W,H);
+
+    // distant mountains
+    const px = -cam.x*0.3;
+    ctx.globalAlpha = 0.7;
+    drawMountain(px + 0, H-220, 800, 160, '#0e1420');
+    drawMountain(px + 500, H-240, 1000, 180, '#121a2a');
+    ctx.globalAlpha = 1;
+
+    // drifting ash
+    const t = performance.now() / 1000;
+    for (let i=0;i<80;i++) {
+      const ax = ((i*97)%W + (t*20*(i%3?1:-1))) % W;
+      const ay = (i*37)%H;
+      ctx.fillStyle = 'rgba(255,255,255,0.08)';
+      ctx.fillRect(ax, ay, 2, 2);
+    }
+  }
+  function drawMountain(x, y, w, h, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(x, y+h);
+    ctx.lineTo(x+w*0.25, y);
+    ctx.lineTo(x+w*0.5, y+h*0.6);
+    ctx.lineTo(x+w*0.8, y+h*0.2);
+    ctx.lineTo(x+w, y+h);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawPlatforms() {
+    for (const p of level.platforms) {
+      ctx.fillStyle = '#1a1f27';
+      ctx.fillRect(p.x - cam.x, p.y - cam.y, p.w, p.h);
+      // edge highlight
+      ctx.fillStyle = 'rgba(200,220,255,0.08)';
+      ctx.fillRect(p.x - cam.x, p.y - cam.y, p.w, 3);
+    }
+  }
+
+  function drawShrine() {
+    const s = level.shrine;
+    const x = s.x - cam.x, y = s.y - cam.y;
+    // pedestal
+    ctx.fillStyle = '#1f2630';
+    ctx.fillRect(x-8, y, 16, 40);
+    // flame
+    const t = performance.now()/1000;
+    const flick = Math.sin(t*8)*2;
+    ctx.beginPath();
+    ctx.fillStyle = '#f59e0b';
+    ctx.ellipse(x, y-10+flick, 10, 16, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.fillStyle = '#fde68a';
+    ctx.ellipse(x, y-12+flick, 6, 10, 0, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  function drawFogDoor() {
+    const f = level.fogDoor;
+    const x = f.x - cam.x, y = f.y - cam.y;
+    // fog
+    const t = performance.now()/1000;
+    for (let i=0;i<8;i++) {
+      ctx.fillStyle = `rgba(180,200,255,${0.08 + 0.02*Math.sin(t*2 + i)})`;
+      ctx.fillRect(x-2+i*6, y-6, 4, f.h+12);
+    }
+  }
+
+  function drawPlayer() {
+    const x = player.x - cam.x, y = player.y - cam.y;
+
+    // shadow
+    ctx.globalAlpha = 0.5;
+    ctx.fillStyle = '#000';
+    ctx.beginPath();
+    ctx.ellipse(x+player.w/2, y+player.h, 18, 6, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // body (minimalist knight silhouette)
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(x, y, player.w, player.h);
+    // helm
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(x+6, y-10, 24, 12);
+    // cape
+    ctx.fillStyle = 'rgba(120,135,170,0.25)';
+    ctx.fillRect(x-10, y+10, 10, 36);
+
+    // weapon swing
+    if (player.atkT > 0) {
+      ctx.save();
+      ctx.translate(x + (player.dir>0? player.w-2 : 2), y+20);
+      ctx.rotate((player.dir>0?1:-1) * (-Math.PI/3 + (0.35 - player.atkT)*3));
+      ctx.fillStyle = '#e5e7eb';
+      ctx.fillRect(0, -3, 28, 6);
+      ctx.restore();
+    }
+    // roll indicator
+    if (player.rollT > 0) {
+      ctx.globalAlpha = 0.25;
+      ctx.fillStyle = '#8ab4f8';
+      ctx.fillRect(x-6, y-6, player.w+12, player.h+12);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawEnemy() {
+    if (enemy.state === 'dead') return;
+    const x = enemy.x - cam.x, y = enemy.y - cam.y;
+
+    // body
+    ctx.fillStyle = '#8f5c5c';
+    ctx.fillRect(x, y, enemy.w, enemy.h);
+    // mask
+    ctx.fillStyle = '#b98b8b';
+    ctx.fillRect(x+14, y-12, 36, 14);
+    // telegraph during windup
+    if (enemy.state === 'windup') {
+      ctx.globalAlpha = 0.18 + 0.14*Math.sin(performance.now()/90);
+      ctx.fillStyle = '#ff4d4d';
+      ctx.fillRect(x-20, y-20, enemy.w+40, enemy.h+40);
+      ctx.globalAlpha = 1;
+    }
+    // boss HP bar (top center when aggro)
+    if (enemy.aggro && enemy.state !== 'dead') {
+      const bw = Math.min(520, W*0.8), bh = 10;
+      const bx = (W - bw)/2, by = 18+36;
+      ctx.fillStyle = 'rgba(255,255,255,0.1)';
+      ctx.fillRect(bx, by, bw, bh);
+      const pct = clamp(enemy.hp / enemy.hpMax, 0, 1);
+      ctx.fillStyle = '#a91e1e';
+      ctx.fillRect(bx, by, bw*pct, bh);
+      ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+      ctx.strokeRect(bx, by, bw, bh);
+    }
+  }
+
+  // MAIN LOOP
+  let last = performance.now();
+  function frame(ts) {
+    const dt = Math.min(0.033, (ts - last)/1000);
+    last = ts;
+
+    updatePlayer(dt);
+    updateEnemy(dt);
+    playerAttackCheck();
+
+    // Camera follow
+    cam.x = clamp(player.x - W/2 + player.w/2, 0, level.width - W);
+    cam.y = 0;
+
+    // Render
+    drawBackground();
+    drawPlatforms();
+    drawShrine();
+    drawFogDoor();
+    drawPlayer();
+    drawEnemy();
+
+    // HUD
+    hudHP.style.width = (100 * clamp(player.hp/player.hpMax,0,1)) + '%';
+    hudSt.style.width = (100 * clamp(player.stam/player.stamMax,0,1)) + '%';
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // Help text for controls
+  function showControlsToast() {
+    const isTouch = matchMedia('(pointer: coarse)').matches;
+    toast.innerHTML = isTouch
+      ? 'Touch ▶︎ ◀︎ to move, ⤒ to jump, ⚔︎ to attack, ↺ to roll, ☼ to interact (shrine/fog).'
+      : 'Keyboard: A/D or ◀︎/▶︎ to move, W/↑/Space to jump, J/F to attack, K to roll, E to interact.';
+  }
+  showControlsToast();
+
+})();</script>
+</body>
+</html>
